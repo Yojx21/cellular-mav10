@@ -1,0 +1,294 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include "apfs_ro.h"
+#include "qmi.h"
+#include "rmnet_nl.h"
+#include "sahara.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static void usage(const char *prog)
+{
+	fprintf(stderr,
+		"Usage: %s <command> [options]\n"
+		"Commands:\n"
+		"  boot      [--blk DEV | --fw-dir DIR] [--tty /dev/ttyUSB0] [--cdc /dev/cdc-wdm0]\n"
+		"  activate  --ticket FILE [--cdc /dev/cdc-wdm0]\n"
+		"  status    [--cdc /dev/cdc-wdm0] [--online]\n"
+		"  data-up   [--apn APN] [--cdc /dev/cdc-wdm0] [--iface wwan0] [--rmnet rmnet0] [--mux-id 1]\n"
+		"  sms       --to NUMBER --text MSG [--cdc /dev/cdc-wdm0]\n"
+		"  up        --ticket FILE [--blk DEV | --fw-dir DIR] [--apn APN] [--wait-reg 25]\n",
+		prog);
+}
+
+static int read_ticket(const char *path, uint8_t **out, size_t *len_out)
+{
+	struct stat st;
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		fprintf(stderr, "cannot open ticket %s: %s\n", path, strerror(errno));
+		return -errno;
+	}
+	if (fstat(fd, &st) < 0 || st.st_size <= 0 || st.st_size > 16384) {
+		close(fd);
+		return -EINVAL;
+	}
+	size_t sz = (size_t)st.st_size;
+	uint8_t *buf = malloc(sz);
+	if (!buf) {
+		close(fd);
+		return -ENOMEM;
+	}
+	size_t done = 0;
+	while (done < sz) {
+		ssize_t r = read(fd, buf + done, sz - done);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r <= 0) {
+			free(buf);
+			close(fd);
+			return -EIO;
+		}
+		done += (size_t)r;
+	}
+	close(fd);
+	*out = buf;
+	*len_out = sz;
+	return 0;
+}
+
+static void sleep_1s(void)
+{
+	struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
+	nanosleep(&ts, NULL);
+}
+
+static int wait_for_file(const char *path, int timeout_s)
+{
+	for (int i = 0; i < timeout_s * 10; i++) {
+		if (access(path, F_OK) == 0)
+			return 0;
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 100000000L };
+		nanosleep(&ts, NULL);
+	}
+	return -ETIMEDOUT;
+}
+
+static void write_dns_state(const struct mav10_net_cfg *cfg)
+{
+	if (mkdir("/run/cellular", 0755) < 0 && errno != EEXIST)
+		return;
+	FILE *f = fopen("/run/cellular/dns", "w");
+	if (!f)
+		return;
+	char b[INET_ADDRSTRLEN];
+	if (cfg->dns1.s_addr) {
+		inet_ntop(AF_INET, &cfg->dns1, b, sizeof(b));
+		fprintf(f, "nameserver %s\n", b);
+	}
+	if (cfg->dns2.s_addr) {
+		inet_ntop(AF_INET, &cfg->dns2, b, sizeof(b));
+		fprintf(f, "nameserver %s\n", b);
+	}
+	fclose(f);
+}
+
+static int cmd_boot(const char *blk, const char *fw_dir, const char *tty, const char *cdc)
+{
+	if (mav10_usb_has_device("05c6", "9011") && access(cdc, F_OK) == 0) {
+		printf("[boot] modem already in mission mode (05c6:9011)\n");
+		return 0;
+	}
+
+	struct mav10_fw_set fw;
+	int rc = fw_dir ? mav10_load_from_dir(fw_dir, &fw) : mav10_load_from_apfs(blk, &fw);
+	if (rc < 0)
+		return 1;
+	rc = mav10_sahara_boot(tty, cdc, &fw);
+	mav10_fw_free(&fw);
+	return rc < 0 ? 1 : 0;
+}
+
+static int cmd_activate(const char *ticket_path, const char *cdc)
+{
+	uint8_t *tkt = NULL;
+	size_t tlen = 0;
+
+	if (ticket_path && read_ticket(ticket_path, &tkt, &tlen) < 0)
+		return 1;
+	if (wait_for_file(cdc, 10) < 0) {
+		fprintf(stderr, "[qmi] %s not found\n", cdc);
+		free(tkt);
+		return 1;
+	}
+
+	struct mav10_qmi_ctx qmi;
+	if (qmi_open(&qmi, cdc) < 0) {
+		free(tkt);
+		return 1;
+	}
+	int rc = mav10_qmi_activate(&qmi, tkt, tlen);
+	qmi_close(&qmi);
+	free(tkt);
+	return rc < 0 ? 1 : 0;
+}
+
+static int cmd_status(const char *cdc, int ensure_online)
+{
+	struct mav10_qmi_ctx qmi;
+	if (qmi_open(&qmi, cdc) < 0)
+		return 1;
+	int reg = 0;
+	int rc = mav10_qmi_status(&qmi, ensure_online, &reg);
+	qmi_close(&qmi);
+	return rc < 0 ? 1 : 0;
+}
+
+static int cmd_data_up(const char *cdc, const char *apn, const char *user, const char *pass,
+		       const char *parent_if, const char *rmnet_if, uint16_t mux_id)
+{
+	if (mav10_rmnet_prepare_parent(parent_if) < 0)
+		return 1;
+
+	struct mav10_qmi_ctx qmi;
+	if (qmi_open(&qmi, cdc) < 0)
+		return 1;
+	struct mav10_net_cfg cfg;
+	int rc = mav10_qmi_data_up(&qmi, apn, user, pass, (uint8_t)mux_id, &cfg);
+	qmi_close(&qmi);
+	if (rc < 0)
+		return 1;
+
+	if (mav10_rmnet_setup(parent_if, rmnet_if, mux_id, &cfg) < 0)
+		return 1;
+	write_dns_state(&cfg);
+	return 0;
+}
+
+static int cmd_sms(const char *cdc, const char *to, const char *text)
+{
+	struct mav10_qmi_ctx qmi;
+	if (qmi_open(&qmi, cdc) < 0)
+		return 1;
+	int rc = mav10_qmi_send_sms(&qmi, to, text);
+	qmi_close(&qmi);
+	return rc < 0 ? 1 : 0;
+}
+
+static int cmd_up(const char *blk, const char *fw_dir, const char *ticket_path,
+		  const char *apn, const char *user, const char *pass,
+		  const char *tty, const char *cdc,
+		  const char *parent_if, const char *rmnet_if, uint16_t mux_id, int wait_reg_s)
+{
+	if (cmd_boot(blk, fw_dir, tty, cdc) != 0)
+		return 1;
+	if (cmd_activate(ticket_path, cdc) != 0)
+		return 1;
+
+	struct mav10_qmi_ctx qmi;
+	if (qmi_open(&qmi, cdc) < 0)
+		return 1;
+	int reg = 0;
+	if (mav10_qmi_status(&qmi, 1, &reg) < 0) {
+		qmi_close(&qmi);
+		return 1;
+	}
+	for (int i = 0; !reg && i < wait_reg_s; i++) {
+		sleep_1s();
+		if (mav10_qmi_status(&qmi, 0, &reg) < 0) {
+			qmi_close(&qmi);
+			return 1;
+		}
+	}
+	qmi_close(&qmi);
+	if (!reg) {
+		fprintf(stderr, "[nas] timed out waiting for network registration (%ds)\n", wait_reg_s);
+		return 1;
+	}
+	return cmd_data_up(cdc, apn, user, pass, parent_if, rmnet_if, mux_id);
+}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (argc < 2) {
+		usage(argv[0]);
+		return 2;
+	}
+
+	const char *cmd = argv[1];
+	const char *blk = NULL;
+	const char *fw_dir = NULL;
+	const char *ticket = NULL;
+	const char *apn = NULL;
+	const char *user = NULL;
+	const char *pass = NULL;
+	const char *tty = "/dev/ttyUSB0";
+	const char *cdc = "/dev/cdc-wdm0";
+	const char *parent_if = "wwan0";
+	const char *rmnet_if = "rmnet0";
+	const char *to = NULL;
+	const char *text = NULL;
+	uint16_t mux_id = 1;
+	int ensure_online = 0;
+	int wait_reg = 25;
+
+	for (int i = 2; i < argc; i++) {
+		if (strcmp(argv[i], "--blk") == 0 && i + 1 < argc) blk = argv[++i];
+		else if (strcmp(argv[i], "--fw-dir") == 0 && i + 1 < argc) fw_dir = argv[++i];
+		else if (strcmp(argv[i], "--ticket") == 0 && i + 1 < argc) ticket = argv[++i];
+		else if (strcmp(argv[i], "--apn") == 0 && i + 1 < argc) apn = argv[++i];
+		else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc) user = argv[++i];
+		else if (strcmp(argv[i], "--pass") == 0 && i + 1 < argc) pass = argv[++i];
+		else if (strcmp(argv[i], "--tty") == 0 && i + 1 < argc) tty = argv[++i];
+		else if (strcmp(argv[i], "--cdc") == 0 && i + 1 < argc) cdc = argv[++i];
+		else if (strcmp(argv[i], "--iface") == 0 && i + 1 < argc) parent_if = argv[++i];
+		else if (strcmp(argv[i], "--rmnet") == 0 && i + 1 < argc) rmnet_if = argv[++i];
+		else if (strcmp(argv[i], "--to") == 0 && i + 1 < argc) to = argv[++i];
+		else if (strcmp(argv[i], "--text") == 0 && i + 1 < argc) text = argv[++i];
+		else if (strcmp(argv[i], "--mux-id") == 0 && i + 1 < argc) mux_id = (uint16_t)atoi(argv[++i]);
+		else if (strcmp(argv[i], "--wait-reg") == 0 && i + 1 < argc) wait_reg = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--online") == 0) ensure_online = 1;
+		else {
+			usage(argv[0]);
+			return 2;
+		}
+	}
+
+	if (strcmp(cmd, "--selftest") == 0) {
+		if (mav10_selftest_apfs() != 0 || mav10_selftest_qmi() != 0) {
+			fprintf(stderr, "selftest failed\n");
+			return 1;
+		}
+		printf("cellular-mav10 selftest: OK\n");
+		return 0;
+	}
+	if (strcmp(cmd, "boot") == 0)
+		return cmd_boot(blk, fw_dir, tty, cdc);
+	if (strcmp(cmd, "activate") == 0) {
+		if (!ticket) { usage(argv[0]); return 2; }
+		return cmd_activate(ticket, cdc);
+	}
+	if (strcmp(cmd, "status") == 0)
+		return cmd_status(cdc, ensure_online);
+	if (strcmp(cmd, "data-up") == 0)
+		return cmd_data_up(cdc, apn, user, pass, parent_if, rmnet_if, mux_id);
+	if (strcmp(cmd, "sms") == 0) {
+		if (!to || !text) { usage(argv[0]); return 2; }
+		return cmd_sms(cdc, to, text);
+	}
+	if (strcmp(cmd, "up") == 0) {
+		if (!ticket) { usage(argv[0]); return 2; }
+		return cmd_up(blk, fw_dir, ticket, apn, user, pass, tty, cdc, parent_if, rmnet_if, mux_id, wait_reg);
+	}
+
+	usage(argv[0]);
+	return 2;
+}
