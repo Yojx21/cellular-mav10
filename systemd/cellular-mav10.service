@@ -3,7 +3,6 @@ Description=Apple Mav10 (MDM9625M) cellular modem bring-up
 After=systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 ConditionPathExists=/etc/cellular/enabled
-ConditionPathExists=/var/lib/cellular/activation-ticket.der
 
 [Service]
 Type=oneshot
@@ -11,7 +10,8 @@ RemainAfterExit=yes
 RuntimeDirectory=cellular
 StateDirectory=cellular
 StateDirectoryMode=0711
-ExecStart=/usr/bin/cellular-mav10 up --ticket /var/lib/cellular/activation-ticket.der
+ExecCondition=/usr/bin/cellular-mav10 check-board
+ExecStart=/usr/bin/cellular-mav10 up
 
 [Install]
 WantedBy=multi-user.target

@@ -339,29 +339,28 @@ int mav10_qmi_activate(struct mav10_qmi_ctx *ctx, const uint8_t *ticket, size_t 
 
 	if (state != 0) {
 		if (!ticket || ticket_len == 0) {
-			fprintf(stderr, "[bsp] modem unactivated (state=0x%x) and no ticket supplied\n", state);
-			qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
-			return -ENOKEY;
-		}
-		struct tlv_buf req = {0};
-		if (tlv_add(&req, 0x01, ticket, (uint16_t)ticket_len) < 0) {
-			qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
-			return -EINVAL;
-		}
-		rc = qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB002, &req, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
-		if (rc != 0) {
-			fprintf(stderr, "[bsp] 0xB002 activation failed rc=%d qmi_err=0x%x\n", rc, qerr);
-			qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
-			return -EACCES;
-		}
-		uint32_t new_state = 0xFFFFFFFFU;
-		v = tlv_find(tlvs, rlen, 0x03, &vl);
-		if (v && vl >= 4)
-			new_state = q_rd32(v);
-		printf("[bsp] 0xB002 send activation manifest -> state=0x%x\n", new_state);
-		if (new_state != 0) {
-			qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
-			return -EACCES;
+			printf("[bsp] modem unactivated (state=0x%x) and no ticket supplied; continuing without 0xB002 activation\n", state);
+		} else {
+			struct tlv_buf req = {0};
+			if (tlv_add(&req, 0x01, ticket, (uint16_t)ticket_len) < 0) {
+				qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
+				return -EINVAL;
+			}
+			rc = qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB002, &req, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
+			if (rc != 0) {
+				fprintf(stderr, "[bsp] 0xB002 activation failed rc=%d qmi_err=0x%x\n", rc, qerr);
+				qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
+				return -EACCES;
+			}
+			uint32_t new_state = 0xFFFFFFFFU;
+			v = tlv_find(tlvs, rlen, 0x03, &vl);
+			if (v && vl >= 4)
+				new_state = q_rd32(v);
+			printf("[bsp] 0xB002 send activation manifest -> state=0x%x\n", new_state);
+			if (new_state != 0) {
+				qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
+				return -EACCES;
+			}
 		}
 	}
 

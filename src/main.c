@@ -14,18 +14,66 @@
 #include <time.h>
 #include <unistd.h>
 
+#define DEFAULT_COMPAT_PATH "/proc/device-tree/compatible"
+#define DEFAULT_TICKET_PATH "/var/lib/cellular/activation-ticket.der"
+
 static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage: %s <command> [options]\n"
 		"Commands:\n"
-		"  boot      [--blk DEV | --fw-dir DIR] [--tty /dev/ttyUSB0] [--cdc /dev/cdc-wdm0]\n"
-		"  activate  --ticket FILE [--cdc /dev/cdc-wdm0]\n"
-		"  status    [--cdc /dev/cdc-wdm0] [--online]\n"
-		"  data-up   [--apn APN] [--cdc /dev/cdc-wdm0] [--iface wwan0] [--rmnet rmnet0] [--mux-id 1]\n"
-		"  sms       --to NUMBER --text MSG [--cdc /dev/cdc-wdm0]\n"
-		"  up        --ticket FILE [--blk DEV | --fw-dir DIR] [--apn APN] [--wait-reg 25]\n",
+		"  check-board [--compat PATH]\n"
+		"  boot        [--blk DEV | --fw-dir DIR] [--tty /dev/ttyUSB0] [--cdc /dev/cdc-wdm0]\n"
+		"  activate    --ticket FILE [--cdc /dev/cdc-wdm0]\n"
+		"  status      [--cdc /dev/cdc-wdm0] [--online]\n"
+		"  data-up     [--apn APN] [--cdc /dev/cdc-wdm0] [--iface wwan0] [--rmnet rmnet0] [--mux-id 1]\n"
+		"  sms         --to NUMBER --text MSG [--cdc /dev/cdc-wdm0]\n"
+		"  up          [--ticket FILE] [--blk DEV | --fw-dir DIR] [--apn APN] [--wait-reg 25]\n",
 		prog);
+}
+
+static int check_compatible_buf(const char *buf, size_t len)
+{
+	size_t pos = 0;
+	while (pos < len) {
+		size_t slen = strnlen(buf + pos, len - pos);
+		if (slen > 0 && (strcmp(buf + pos, "apple,n69u") == 0 ||
+				 strcmp(buf + pos, "apple,n69") == 0))
+			return 0;
+		pos += slen + 1;
+	}
+	return 1;
+}
+
+static int cmd_check_board(const char *compat_path)
+{
+	const char *path = compat_path ? compat_path : DEFAULT_COMPAT_PATH;
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return 1;
+	char buf[1024];
+	ssize_t n = read(fd, buf, sizeof(buf));
+	close(fd);
+	if (n <= 0)
+		return 1;
+	return check_compatible_buf(buf, (size_t)n);
+}
+
+static int selftest_board(void)
+{
+	static const char n69u[] = "apple,n69u\0apple,s8000\0";
+	static const char n69[] = "apple,n69\0apple,s8003\0";
+	static const char n71m[] = "apple,n71m\0apple,s8003\0";
+	static const char n69x[] = "apple,n69x\0";
+	static const char n104[] = "apple,n104\0apple,t8030\0";
+
+	if (check_compatible_buf(n69u, sizeof(n69u) - 1) != 0) return -1;
+	if (check_compatible_buf(n69, sizeof(n69) - 1) != 0) return -1;
+	if (check_compatible_buf(n71m, sizeof(n71m) - 1) == 0) return -1;
+	if (check_compatible_buf(n69x, sizeof(n69x) - 1) == 0) return -1;
+	if (check_compatible_buf(n104, sizeof(n104) - 1) == 0) return -1;
+	if (check_compatible_buf("", 0) == 0) return -1;
+	return 0;
 }
 
 static int read_ticket(const char *path, uint8_t **out, size_t *len_out)
@@ -189,7 +237,10 @@ static int cmd_up(const char *blk, const char *fw_dir, const char *ticket_path,
 {
 	if (cmd_boot(blk, fw_dir, tty, cdc) != 0)
 		return 1;
-	if (cmd_activate(ticket_path, cdc) != 0)
+	const char *tkt = ticket_path;
+	if (!tkt && access(DEFAULT_TICKET_PATH, R_OK) == 0)
+		tkt = DEFAULT_TICKET_PATH;
+	if (cmd_activate(tkt, cdc) != 0)
 		return 1;
 
 	struct mav10_qmi_ctx qmi;
@@ -224,6 +275,7 @@ int main(int argc, char **argv)
 	}
 
 	const char *cmd = argv[1];
+	const char *compat = NULL;
 	const char *blk = NULL;
 	const char *fw_dir = NULL;
 	const char *ticket = NULL;
@@ -241,7 +293,8 @@ int main(int argc, char **argv)
 	int wait_reg = 25;
 
 	for (int i = 2; i < argc; i++) {
-		if (strcmp(argv[i], "--blk") == 0 && i + 1 < argc) blk = argv[++i];
+		if (strcmp(argv[i], "--compat") == 0 && i + 1 < argc) compat = argv[++i];
+		else if (strcmp(argv[i], "--blk") == 0 && i + 1 < argc) blk = argv[++i];
 		else if (strcmp(argv[i], "--fw-dir") == 0 && i + 1 < argc) fw_dir = argv[++i];
 		else if (strcmp(argv[i], "--ticket") == 0 && i + 1 < argc) ticket = argv[++i];
 		else if (strcmp(argv[i], "--apn") == 0 && i + 1 < argc) apn = argv[++i];
@@ -263,13 +316,15 @@ int main(int argc, char **argv)
 	}
 
 	if (strcmp(cmd, "--selftest") == 0) {
-		if (mav10_selftest_apfs() != 0 || mav10_selftest_qmi() != 0) {
+		if (mav10_selftest_apfs() != 0 || mav10_selftest_qmi() != 0 || selftest_board() != 0) {
 			fprintf(stderr, "selftest failed\n");
 			return 1;
 		}
 		printf("cellular-mav10 selftest: OK\n");
 		return 0;
 	}
+	if (strcmp(cmd, "check-board") == 0)
+		return cmd_check_board(compat);
 	if (strcmp(cmd, "boot") == 0)
 		return cmd_boot(blk, fw_dir, tty, cdc);
 	if (strcmp(cmd, "activate") == 0) {
@@ -284,10 +339,8 @@ int main(int argc, char **argv)
 		if (!to || !text) { usage(argv[0]); return 2; }
 		return cmd_sms(cdc, to, text);
 	}
-	if (strcmp(cmd, "up") == 0) {
-		if (!ticket) { usage(argv[0]); return 2; }
+	if (strcmp(cmd, "up") == 0)
 		return cmd_up(blk, fw_dir, ticket, apn, user, pass, tty, cdc, parent_if, rmnet_if, mux_id, wait_reg);
-	}
 
 	usage(argv[0]);
 	return 2;

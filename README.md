@@ -14,10 +14,13 @@ Zero external libraries; uses only libc and Linux kernel UAPI headers.
 
 ## Usage
 ```sh
+cellular-mav10 check-board [--compat /proc/device-tree/compatible]
 cellular-mav10 boot [--blk /dev/nvme0n1p1 | --fw-dir DIR]
 cellular-mav10 activate --ticket /var/lib/cellular/activation-ticket.der
 cellular-mav10 status
 cellular-mav10 data-up [--apn orange] [--mux-id 1]
-cellular-mav10 up --ticket /var/lib/cellular/activation-ticket.der [--apn orange]
+cellular-mav10 up [--ticket /var/lib/cellular/activation-ticket.der] [--apn orange]
 cellular-mav10 sms --to +33600000000 --text "Hello"
 ```
+
+The systemd unit (`cellular-mav10.service`) starts only when `/etc/cellular/enabled` exists and `ExecCondition=/usr/bin/cellular-mav10 check-board` matches `apple,n69u` or `apple,n69` (iPhone SE 1st gen). If `/var/lib/cellular/activation-ticket.der` is present, `up` sends it over BSP `0xB002`; otherwise it skips activation and still brings up data where supported.
