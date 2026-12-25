@@ -1,0 +1,3 @@
+# Apple Mav13 modem channels over MHI/PCIe
+KERNEL=="wwan0sahara0", MODE="0660", GROUP="tablet"
+KERNEL=="wwan0qmi0", MODE="0660", GROUP="tablet"

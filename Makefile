@@ -5,6 +5,7 @@ LDFLAGS ?=
 PREFIX ?= /usr
 BINDIR ?= $(PREFIX)/bin
 UNITDIR ?= $(PREFIX)/lib/systemd/system
+UDEVDIR ?= $(PREFIX)/lib/udev/rules.d
 
 SRCS = src/main.c src/apfs_ro.c src/sahara.c src/qmi.c src/rmnet_nl.c
 OBJS = $(SRCS:.c=.o)
@@ -24,6 +25,7 @@ check: $(TARGET)
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(DESTDIR)$(BINDIR)/$(TARGET)
 	install -Dm644 systemd/cellular-mav10.service $(DESTDIR)$(UNITDIR)/cellular-mav10.service
+	install -Dm644 etc/udev/rules.d/99-cellular-mav13.rules $(DESTDIR)$(UDEVDIR)/99-cellular-mav13.rules
 	install -Dm644 LICENSE $(DESTDIR)$(PREFIX)/share/licenses/$(TARGET)/LICENSE
 
 clean:

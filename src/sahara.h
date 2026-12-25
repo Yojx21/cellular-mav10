@@ -4,8 +4,7 @@
 
 #include "apfs_ro.h"
 
-int mav10_sahara_boot(const char *tty_path, const char *cdc_wdm_path,
-		      const struct mav10_fw_set *fw);
-int mav10_usb_has_device(const char *vid, const char *pid);
+int mav10_sahara_boot(const char *sahara_path, const char *tty_path,
+		      const char *cdc_wdm_path, const struct mav10_fw_set *fw);
 
 #endif

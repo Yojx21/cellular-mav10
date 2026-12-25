@@ -23,56 +23,95 @@ static void usage(const char *prog)
 		"Usage: %s <command> [options]\n"
 		"Commands:\n"
 		"  check-board [--compat PATH]\n"
-		"  boot        [--blk DEV | --fw-dir DIR] [--tty /dev/ttyUSB0] [--cdc /dev/cdc-wdm0]\n"
-		"  activate    --ticket FILE [--cdc /dev/cdc-wdm0]\n"
-		"  status      [--cdc /dev/cdc-wdm0] [--online]\n"
-		"  data-up     [--apn APN] [--cdc /dev/cdc-wdm0] [--iface wwan0] [--rmnet rmnet0] [--mux-id 1]\n"
-		"  sms         --to NUMBER --text MSG [--cdc /dev/cdc-wdm0]\n"
-		"  up          [--ticket FILE] [--blk DEV | --fw-dir DIR] [--apn APN] [--wait-reg 25]\n",
+		"  boot        [--blk DEV | --fw-dir DIR] [--tty DEV | --sahara DEV] [--cdc DEV]\n"
+		"  activate    --ticket FILE [--cdc DEV]\n"
+		"  status      [--cdc DEV] [--online]\n"
+		"  data-up     [--apn APN] [--cdc DEV] [--iface wwan0] [--rmnet rmnet0] [--mux-id 1]\n"
+		"  sms         --to NUMBER --text MSG [--cdc DEV]\n"
+		"  up          [--ticket FILE] [--blk DEV | --fw-dir DIR] [--tty DEV] [--sahara DEV]\n"
+		"              [--cdc DEV] [--apn APN] [--wait-reg 25]\n"
+		"Mav10 defaults: --fw-dir /lib/firmware/apple/mav10 --tty /dev/ttyUSB0 --cdc /dev/cdc-wdm0\n"
+		"Mav13 defaults: --fw-dir /lib/firmware/apple/mav13 --sahara /dev/wwan0sahara0 --cdc /dev/wwan0qmi0\n",
 		prog);
 }
 
-static int check_compatible_buf(const char *buf, size_t len)
+enum board_kind {
+	BOARD_NONE,
+	BOARD_MAV10,
+	BOARD_MAV13,
+};
+
+static int token_is(const char *buf, size_t len, const char *name)
 {
-	size_t pos = 0;
-	while (pos < len) {
-		size_t slen = strnlen(buf + pos, len - pos);
-		if (slen > 0 && (strcmp(buf + pos, "apple,n69u") == 0 ||
-				 strcmp(buf + pos, "apple,n69") == 0))
-			return 0;
-		pos += slen + 1;
-	}
-	return 1;
+	size_t nlen = strlen(name);
+	return len == nlen && memcmp(buf, name, nlen) == 0;
 }
 
-static int cmd_check_board(const char *compat_path)
+static enum board_kind board_classify(const char *buf, size_t len)
+{
+	size_t pos = 0;
+	enum board_kind kind = BOARD_NONE;
+
+	while (pos < len) {
+		size_t slen = strnlen(buf + pos, len - pos);
+		if (slen > 0) {
+			if (token_is(buf + pos, slen, "apple,n69u") ||
+			    token_is(buf + pos, slen, "apple,n69"))
+				return BOARD_MAV10;
+			if (token_is(buf + pos, slen, "apple,n66") ||
+			    token_is(buf + pos, slen, "apple,n66m") ||
+			    token_is(buf + pos, slen, "apple,n71") ||
+			    token_is(buf + pos, slen, "apple,n71m"))
+				kind = BOARD_MAV13;
+		}
+		pos += slen + 1;
+	}
+	return kind;
+}
+
+static enum board_kind detect_board(const char *compat_path)
 {
 	const char *path = compat_path ? compat_path : DEFAULT_COMPAT_PATH;
 	int fd = open(path, O_RDONLY);
 	if (fd < 0)
-		return 1;
+		return BOARD_NONE;
 	char buf[1024];
 	ssize_t n = read(fd, buf, sizeof(buf));
 	close(fd);
 	if (n <= 0)
-		return 1;
-	return check_compatible_buf(buf, (size_t)n);
+		return BOARD_NONE;
+	return board_classify(buf, (size_t)n);
+}
+
+static int cmd_check_board(const char *compat_path)
+{
+	return detect_board(compat_path) == BOARD_NONE ? 1 : 0;
 }
 
 static int selftest_board(void)
 {
 	static const char n69u[] = "apple,n69u\0apple,s8000\0";
 	static const char n69[] = "apple,n69\0apple,s8003\0";
+	static const char n66[] = "apple,n66\0apple,s8000\0";
+	static const char n66m[] = "apple,n66m\0apple,s8000\0";
+	static const char n71[] = "apple,n71\0apple,s8000\0";
 	static const char n71m[] = "apple,n71m\0apple,s8003\0";
 	static const char n69x[] = "apple,n69x\0";
+	static const char n66x[] = "apple,n66x\0";
+	static const char n71x[] = "apple,n71x\0";
 	static const char n104[] = "apple,n104\0apple,t8030\0";
 
-	if (check_compatible_buf(n69u, sizeof(n69u) - 1) != 0) return -1;
-	if (check_compatible_buf(n69, sizeof(n69) - 1) != 0) return -1;
-	if (check_compatible_buf(n71m, sizeof(n71m) - 1) == 0) return -1;
-	if (check_compatible_buf(n69x, sizeof(n69x) - 1) == 0) return -1;
-	if (check_compatible_buf(n104, sizeof(n104) - 1) == 0) return -1;
-	if (check_compatible_buf("", 0) == 0) return -1;
+	if (board_classify(n69u, sizeof(n69u) - 1) != BOARD_MAV10) return -1;
+	if (board_classify(n69, sizeof(n69) - 1) != BOARD_MAV10) return -1;
+	if (board_classify(n66, sizeof(n66) - 1) != BOARD_MAV13) return -1;
+	if (board_classify(n66m, sizeof(n66m) - 1) != BOARD_MAV13) return -1;
+	if (board_classify(n71, sizeof(n71) - 1) != BOARD_MAV13) return -1;
+	if (board_classify(n71m, sizeof(n71m) - 1) != BOARD_MAV13) return -1;
+	if (board_classify(n69x, sizeof(n69x) - 1) != BOARD_NONE) return -1;
+	if (board_classify(n66x, sizeof(n66x) - 1) != BOARD_NONE) return -1;
+	if (board_classify(n71x, sizeof(n71x) - 1) != BOARD_NONE) return -1;
+	if (board_classify(n104, sizeof(n104) - 1) != BOARD_NONE) return -1;
+	if (board_classify("", 0) != BOARD_NONE) return -1;
 	return 0;
 }
 
@@ -148,18 +187,30 @@ static void write_dns_state(const struct mav10_net_cfg *cfg)
 	fclose(f);
 }
 
-static int cmd_boot(const char *blk, const char *fw_dir, const char *tty, const char *cdc)
+static int cmd_boot(const char *blk, const char *fw_dir, const char *sahara,
+		    const char *tty, const char *cdc)
 {
-	if (mav10_usb_has_device("05c6", "9011") && access(cdc, F_OK) == 0) {
-		printf("[boot] modem already in mission mode (05c6:9011)\n");
+	if (access(cdc, F_OK) == 0) {
+		printf("[boot] modem already in mission mode (%s)\n", cdc);
 		return 0;
 	}
 
 	struct mav10_fw_set fw;
-	int rc = fw_dir ? mav10_load_from_dir(fw_dir, &fw) : mav10_load_from_apfs(blk, &fw);
+	int rc;
+	if (fw_dir) {
+		rc = mav10_load_from_dir(fw_dir, &fw);
+		if (rc < 0) {
+			mav10_fw_free(&fw);
+			fprintf(stderr, "[boot] firmware not in %s (%s); reading from iOS APFS\n",
+				fw_dir, strerror(-rc));
+			rc = mav10_load_from_apfs(blk, &fw);
+		}
+	} else {
+		rc = mav10_load_from_apfs(blk, &fw);
+	}
 	if (rc < 0)
 		return 1;
-	rc = mav10_sahara_boot(tty, cdc, &fw);
+	rc = mav10_sahara_boot(sahara, tty, cdc, &fw);
 	mav10_fw_free(&fw);
 	return rc < 0 ? 1 : 0;
 }
@@ -232,10 +283,10 @@ static int cmd_sms(const char *cdc, const char *to, const char *text)
 
 static int cmd_up(const char *blk, const char *fw_dir, const char *ticket_path,
 		  const char *apn, const char *user, const char *pass,
-		  const char *tty, const char *cdc,
+		  const char *sahara, const char *tty, const char *cdc,
 		  const char *parent_if, const char *rmnet_if, uint16_t mux_id, int wait_reg_s)
 {
-	if (cmd_boot(blk, fw_dir, tty, cdc) != 0)
+	if (cmd_boot(blk, fw_dir, sahara, tty, cdc) != 0)
 		return 1;
 	const char *tkt = ticket_path;
 	if (!tkt && access(DEFAULT_TICKET_PATH, R_OK) == 0)
@@ -282,8 +333,9 @@ int main(int argc, char **argv)
 	const char *apn = NULL;
 	const char *user = NULL;
 	const char *pass = NULL;
-	const char *tty = "/dev/ttyUSB0";
-	const char *cdc = "/dev/cdc-wdm0";
+	const char *tty = NULL;
+	const char *sahara = NULL;
+	const char *cdc = NULL;
 	const char *parent_if = "wwan0";
 	const char *rmnet_if = "rmnet0";
 	const char *to = NULL;
@@ -291,6 +343,7 @@ int main(int argc, char **argv)
 	uint16_t mux_id = 1;
 	int ensure_online = 0;
 	int wait_reg = 25;
+	int tty_explicit = 0;
 
 	for (int i = 2; i < argc; i++) {
 		if (strcmp(argv[i], "--compat") == 0 && i + 1 < argc) compat = argv[++i];
@@ -300,7 +353,8 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--apn") == 0 && i + 1 < argc) apn = argv[++i];
 		else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc) user = argv[++i];
 		else if (strcmp(argv[i], "--pass") == 0 && i + 1 < argc) pass = argv[++i];
-		else if (strcmp(argv[i], "--tty") == 0 && i + 1 < argc) tty = argv[++i];
+		else if (strcmp(argv[i], "--tty") == 0 && i + 1 < argc) { tty = argv[++i]; tty_explicit = 1; }
+		else if (strcmp(argv[i], "--sahara") == 0 && i + 1 < argc) sahara = argv[++i];
 		else if (strcmp(argv[i], "--cdc") == 0 && i + 1 < argc) cdc = argv[++i];
 		else if (strcmp(argv[i], "--iface") == 0 && i + 1 < argc) parent_if = argv[++i];
 		else if (strcmp(argv[i], "--rmnet") == 0 && i + 1 < argc) rmnet_if = argv[++i];
@@ -325,8 +379,23 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(cmd, "check-board") == 0)
 		return cmd_check_board(compat);
+
+	enum board_kind board = detect_board(compat);
+	if (!tty)
+		tty = "/dev/ttyUSB0";
+	if (!cdc)
+		cdc = board == BOARD_MAV13 ? "/dev/wwan0qmi0" : "/dev/cdc-wdm0";
+	if (!sahara && board == BOARD_MAV13 && !tty_explicit)
+		sahara = "/dev/wwan0sahara0";
+	if (!fw_dir) {
+		if (board == BOARD_MAV13)
+			fw_dir = "/lib/firmware/apple/mav13";
+		else if (board == BOARD_MAV10)
+			fw_dir = "/lib/firmware/apple/mav10";
+	}
+
 	if (strcmp(cmd, "boot") == 0)
-		return cmd_boot(blk, fw_dir, tty, cdc);
+		return cmd_boot(blk, fw_dir, sahara, tty, cdc);
 	if (strcmp(cmd, "activate") == 0) {
 		if (!ticket) { usage(argv[0]); return 2; }
 		return cmd_activate(ticket, cdc);
@@ -340,7 +409,8 @@ int main(int argc, char **argv)
 		return cmd_sms(cdc, to, text);
 	}
 	if (strcmp(cmd, "up") == 0)
-		return cmd_up(blk, fw_dir, ticket, apn, user, pass, tty, cdc, parent_if, rmnet_if, mux_id, wait_reg);
+		return cmd_up(blk, fw_dir, ticket, apn, user, pass, sahara, tty, cdc,
+			      parent_if, rmnet_if, mux_id, wait_reg);
 
 	usage(argv[0]);
 	return 2;
