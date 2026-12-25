@@ -1,14 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "sahara.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -62,54 +60,13 @@ static void sleep_ms(int ms)
 	nanosleep(&ts, NULL);
 }
 
-static int read_sysfs_token(const char *path, char *buf, size_t sz)
-{
-	int fd = open(path, O_RDONLY);
-	if (fd < 0)
-		return -1;
-	ssize_t r = read(fd, buf, sz - 1);
-	close(fd);
-	if (r <= 0)
-		return -1;
-	buf[r] = '\0';
-	while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r' || buf[r - 1] == ' '))
-		buf[--r] = '\0';
-	return 0;
-}
-
-int mav10_usb_has_device(const char *vid, const char *pid)
-{
-	DIR *dir = opendir("/sys/bus/usb/devices");
-	struct dirent *de;
-	int found = 0;
-
-	if (!dir)
-		return 0;
-	while ((de = readdir(dir)) != NULL) {
-		char pv[320], pp[320], vbuf[32], pbuf[32];
-		if (de->d_name[0] == '.')
-			continue;
-		if (strlen(de->d_name) > 256)
-			continue;
-		snprintf(pv, sizeof(pv), "/sys/bus/usb/devices/%s/idVendor", de->d_name);
-		snprintf(pp, sizeof(pp), "/sys/bus/usb/devices/%s/idProduct", de->d_name);
-		if (read_sysfs_token(pv, vbuf, sizeof(vbuf)) == 0 &&
-		    read_sysfs_token(pp, pbuf, sizeof(pbuf)) == 0 &&
-		    strcmp(vbuf, vid) == 0 && strcmp(pbuf, pid) == 0) {
-			found = 1;
-			break;
-		}
-	}
-	closedir(dir);
-	return found;
-}
-
-static int open_raw_tty(const char *path)
+static int open_sahara_dev(const char *path)
 {
 	struct termios tio;
 	int fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
 	if (fd < 0)
 		return -errno;
+	/* A serial port needs raw 115200; an MHI chardev has no termios. */
 	if (tcgetattr(fd, &tio) == 0) {
 		tio.c_iflag &= ~(unsigned)(IGNBRK | BRKINT | PARMRK | ISTRIP |
 					   INLCR | IGNCR | ICRNL | IXON);
@@ -194,47 +151,50 @@ static int wait_mission_mode(const char *cdc_wdm_path, int timeout_ms)
 {
 	double deadline = now_sec() + (double)timeout_ms / 1000.0;
 	while (now_sec() < deadline) {
-		if (mav10_usb_has_device("05c6", "9011") && access(cdc_wdm_path, F_OK) == 0)
+		if (access(cdc_wdm_path, F_OK) == 0)
 			return 0;
 		sleep_ms(100);
 	}
 	return -ETIMEDOUT;
 }
 
-static int wait_tty_or_mission(const char *tty_path, const char *cdc_wdm_path, int timeout_ms)
+static int wait_sahara_or_mission(const char *sahara_path, const char *cdc_wdm_path,
+				  int timeout_ms)
 {
 	double deadline = now_sec() + (double)timeout_ms / 1000.0;
 	while (now_sec() < deadline) {
-		if (mav10_usb_has_device("05c6", "9011") && access(cdc_wdm_path, F_OK) == 0)
+		if (access(cdc_wdm_path, F_OK) == 0)
 			return 1;
-		if (mav10_usb_has_device("05c6", "9008") && access(tty_path, F_OK) == 0)
+		if (access(sahara_path, F_OK) == 0)
 			return 0;
 		sleep_ms(100);
 	}
 	return -ETIMEDOUT;
 }
 
-int mav10_sahara_boot(const char *tty_path, const char *cdc_wdm_path,
-		      const struct mav10_fw_set *fw)
+int mav10_sahara_boot(const char *sahara_path, const char *tty_path,
+		      const char *cdc_wdm_path, const struct mav10_fw_set *fw)
 {
-	if (mav10_usb_has_device("05c6", "9011") && access(cdc_wdm_path, F_OK) == 0) {
-		printf("[sahara] modem already in mission mode (05c6:9011)\n");
+	if (access(cdc_wdm_path, F_OK) == 0) {
+		printf("[sahara] modem already in mission mode (%s)\n", cdc_wdm_path);
 		return 0;
 	}
 
-	int w = wait_tty_or_mission(tty_path, cdc_wdm_path, 10000);
+	const char *dev_path = sahara_path ? sahara_path : tty_path;
+	int w = wait_sahara_or_mission(dev_path, cdc_wdm_path, 10000);
 	if (w == 1) {
-		printf("[sahara] modem reached mission mode (05c6:9011)\n");
+		printf("[sahara] modem reached mission mode (%s)\n", cdc_wdm_path);
 		return 0;
 	}
 	if (w < 0) {
-		fprintf(stderr, "[sahara] timed out waiting for %s (05c6:9008)\n", tty_path);
+		fprintf(stderr, "[sahara] timed out waiting for %s or %s\n",
+			dev_path, cdc_wdm_path);
 		return w;
 	}
 
-	int fd = open_raw_tty(tty_path);
+	int fd = open_sahara_dev(dev_path);
 	if (fd < 0) {
-		fprintf(stderr, "[sahara] failed to open %s: %s\n", tty_path, strerror(-fd));
+		fprintf(stderr, "[sahara] failed to open %s: %s\n", dev_path, strerror(-fd));
 		return fd;
 	}
 
@@ -248,23 +208,23 @@ int mav10_sahara_boot(const char *tty_path, const char *cdc_wdm_path,
 		if (rc == 0) {
 			close(fd);
 			fd = -1;
-			w = wait_tty_or_mission(tty_path, cdc_wdm_path, 12000);
+			w = wait_sahara_or_mission(dev_path, cdc_wdm_path, 12000);
 			if (w == 1) {
-				printf("[sahara] AMSS enumerated (05c6:9011) in %.2fs\n", now_sec() - start);
+				printf("[sahara] AMSS enumerated in %.2fs\n", now_sec() - start);
 				return 0;
 			}
 			if (w < 0) {
 				fprintf(stderr, "[sahara] device disappeared after disconnect\n");
 				return w;
 			}
-			fd = open_raw_tty(tty_path);
+			fd = open_sahara_dev(dev_path);
 			if (fd < 0)
 				return fd;
 			continue;
 		}
 		if (rc < 0) {
 			close(fd);
-			if (mav10_usb_has_device("05c6", "9011") && access(cdc_wdm_path, F_OK) == 0)
+			if (access(cdc_wdm_path, F_OK) == 0)
 				return 0;
 			fprintf(stderr, "[sahara] read header failed: %s\n", strerror(-rc));
 			return rc;
@@ -407,7 +367,8 @@ int mav10_sahara_boot(const char *tty_path, const char *cdc_wdm_path,
 			close(fd);
 			fd = -1;
 			if (wait_mission_mode(cdc_wdm_path, 12000) == 0) {
-				printf("[sahara] AMSS enumerated (05c6:9011) in %.2fs\n", now_sec() - start);
+				printf("[sahara] modem entered mission mode in %.2fs\n",
+				       now_sec() - start);
 				return 0;
 			}
 			return -ETIMEDOUT;
