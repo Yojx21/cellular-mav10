@@ -20,6 +20,14 @@
 #define SAHARA_RESET_RESP   0x08U
 #define SAHARA_READ_DATA_64 0x12U
 
+/*
+ * A write() to the MHI wwan port is split into one TRE per port->frag_len
+ * (one MHI data TRE per 0xffff bytes) and queued in a single transfer, so the
+ * whole write must fit in the TX ring at once.  Send image data in modest
+ * pieces to let the ring drain between them.
+ */
+#define SAHARA_WRITE_CHUNK  (64U * 1024U)
+
 #define APPLE_CMD_0XA0      0xA0U
 #define APPLE_CMD_0XA1      0xA1U
 #define APPLE_CMD_0XA2      0xA2U
@@ -202,7 +210,7 @@ int mav10_sahara_boot(const char *sahara_path, const char *tty_path,
 	uint8_t body[4096];
 	int session = 0;
 
-	while (now_sec() - start < 120.0) {
+	while (now_sec() - start < 300.0) {
 		uint8_t hdr[8];
 		int rc = tty_read_exact(fd, hdr, sizeof(hdr), 15000);
 		if (rc == 0) {
@@ -263,6 +271,8 @@ int mav10_sahara_boot(const char *sahara_path, const char *tty_path,
 			put_le32(resp + 16, 0);
 			put_le32(resp + 20, mode);
 			if ((rc = tty_write_all(fd, resp, sizeof(resp), 5000)) < 0) {
+				fprintf(stderr, "[sahara] HELLO_RESP write failed: %s\n",
+					strerror(-rc));
 				close(fd);
 				return rc;
 			}
@@ -290,9 +300,24 @@ int mav10_sahara_boot(const char *sahara_path, const char *tty_path,
 				close(fd);
 				return -ERANGE;
 			}
-			if ((rc = tty_write_all(fd, img->data + offset, (size_t)req_len, 15000)) < 0) {
-				close(fd);
-				return rc;
+			printf("[sahara] <- READ_DATA id=0x%x (%s) off=%llu len=%llu\n",
+			       (uint32_t)img_id, img->name,
+			       (unsigned long long)offset, (unsigned long long)req_len);
+			for (size_t sent = 0; sent < (size_t)req_len; ) {
+				size_t chunk = (size_t)req_len - sent;
+				if (chunk > SAHARA_WRITE_CHUNK)
+					chunk = SAHARA_WRITE_CHUNK;
+				rc = tty_write_all(fd, img->data + offset + sent, chunk, 15000);
+				if (rc < 0) {
+					fprintf(stderr,
+						"[sahara] write %s failed at off=%llu len=%zu: %s\n",
+						img->name,
+						(unsigned long long)(offset + sent),
+						chunk, strerror(-rc));
+					close(fd);
+					return rc;
+				}
+				sent += chunk;
 			}
 		} else if (cmd == SAHARA_END_IMAGE_TX && blen >= 8) {
 			uint32_t img_id = get_le32(body + 0);
