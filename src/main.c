@@ -215,7 +215,7 @@ static int cmd_boot(const char *blk, const char *fw_dir, const char *sahara,
 	return rc < 0 ? 1 : 0;
 }
 
-static int cmd_activate(const char *ticket_path, const char *cdc)
+static int cmd_activate(const char *ticket_path, const char *cdc, int mav13)
 {
 	uint8_t *tkt = NULL;
 	size_t tlen = 0;
@@ -233,7 +233,7 @@ static int cmd_activate(const char *ticket_path, const char *cdc)
 		free(tkt);
 		return 1;
 	}
-	int rc = mav10_qmi_activate(&qmi, tkt, tlen);
+	int rc = mav10_qmi_activate(&qmi, tkt, tlen, mav13);
 	qmi_close(&qmi);
 	free(tkt);
 	return rc < 0 ? 1 : 0;
@@ -284,14 +284,15 @@ static int cmd_sms(const char *cdc, const char *to, const char *text)
 static int cmd_up(const char *blk, const char *fw_dir, const char *ticket_path,
 		  const char *apn, const char *user, const char *pass,
 		  const char *sahara, const char *tty, const char *cdc,
-		  const char *parent_if, const char *rmnet_if, uint16_t mux_id, int wait_reg_s)
+		  const char *parent_if, const char *rmnet_if, uint16_t mux_id, int wait_reg_s,
+		  int mav13)
 {
 	if (cmd_boot(blk, fw_dir, sahara, tty, cdc) != 0)
 		return 1;
 	const char *tkt = ticket_path;
 	if (!tkt && access(DEFAULT_TICKET_PATH, R_OK) == 0)
 		tkt = DEFAULT_TICKET_PATH;
-	if (cmd_activate(tkt, cdc) != 0)
+	if (cmd_activate(tkt, cdc, mav13) != 0)
 		return 1;
 
 	struct mav10_qmi_ctx qmi;
@@ -398,7 +399,7 @@ int main(int argc, char **argv)
 		return cmd_boot(blk, fw_dir, sahara, tty, cdc);
 	if (strcmp(cmd, "activate") == 0) {
 		if (!ticket) { usage(argv[0]); return 2; }
-		return cmd_activate(ticket, cdc);
+		return cmd_activate(ticket, cdc, board == BOARD_MAV13);
 	}
 	if (strcmp(cmd, "status") == 0)
 		return cmd_status(cdc, ensure_online);
@@ -410,7 +411,7 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(cmd, "up") == 0)
 		return cmd_up(blk, fw_dir, ticket, apn, user, pass, sahara, tty, cdc,
-			      parent_if, rmnet_if, mux_id, wait_reg);
+			      parent_if, rmnet_if, mux_id, wait_reg, board == BOARD_MAV13);
 
 	usage(argv[0]);
 	return 2;
