@@ -31,7 +31,7 @@ int mav10_qmi_activate(struct mav10_qmi_ctx *ctx, const uint8_t *ticket, size_t 
 int mav10_qmi_status(struct mav10_qmi_ctx *ctx, int ensure_online, int *registered_out);
 int mav10_qmi_data_up(struct mav10_qmi_ctx *ctx, const char *apn,
 		      const char *user, const char *pass,
-		      uint8_t mux_id, struct mav10_net_cfg *cfg_out);
+		      uint8_t mux_id, int mav13, struct mav10_net_cfg *cfg_out);
 int mav10_qmi_send_sms(struct mav10_qmi_ctx *ctx, const char *to, const char *text);
 int mav10_selftest_qmi(void);
 

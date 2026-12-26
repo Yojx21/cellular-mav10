@@ -26,12 +26,12 @@ static void usage(const char *prog)
 		"  boot        [--blk DEV | --fw-dir DIR] [--tty DEV | --sahara DEV] [--cdc DEV]\n"
 		"  activate    --ticket FILE [--cdc DEV]\n"
 		"  status      [--cdc DEV] [--online]\n"
-		"  data-up     [--apn APN] [--cdc DEV] [--iface wwan0] [--rmnet rmnet0] [--mux-id 1]\n"
+		"  data-up     [--apn APN] [--cdc DEV] [--iface IF] [--rmnet rmnet0] [--mux-id 1]\n"
 		"  sms         --to NUMBER --text MSG [--cdc DEV]\n"
 		"  up          [--ticket FILE] [--blk DEV | --fw-dir DIR] [--tty DEV] [--sahara DEV]\n"
 		"              [--cdc DEV] [--apn APN] [--wait-reg 25]\n"
 		"Mav10 defaults: --fw-dir /usr/lib/firmware/apple/mav10 --tty /dev/ttyUSB0 --cdc /dev/cdc-wdm0\n"
-		"Mav13 defaults: --fw-dir /usr/lib/firmware/apple/mav13 --sahara /dev/wwan0sahara0 --cdc /dev/wwan0qmi0\n",
+		"Mav13 defaults: --fw-dir /usr/lib/firmware/apple/mav13 --sahara /dev/wwan0sahara0 --cdc /dev/wwan0qmi0 --iface mhi_hwip0\n",
 		prog);
 }
 
@@ -251,7 +251,7 @@ static int cmd_status(const char *cdc, int ensure_online)
 }
 
 static int cmd_data_up(const char *cdc, const char *apn, const char *user, const char *pass,
-		       const char *parent_if, const char *rmnet_if, uint16_t mux_id)
+		       const char *parent_if, const char *rmnet_if, uint16_t mux_id, int mav13)
 {
 	if (mav10_rmnet_prepare_parent(parent_if) < 0)
 		return 1;
@@ -260,7 +260,7 @@ static int cmd_data_up(const char *cdc, const char *apn, const char *user, const
 	if (qmi_open(&qmi, cdc) < 0)
 		return 1;
 	struct mav10_net_cfg cfg;
-	int rc = mav10_qmi_data_up(&qmi, apn, user, pass, (uint8_t)mux_id, &cfg);
+	int rc = mav10_qmi_data_up(&qmi, apn, user, pass, (uint8_t)mux_id, mav13, &cfg);
 	qmi_close(&qmi);
 	if (rc < 0)
 		return 1;
@@ -315,7 +315,7 @@ static int cmd_up(const char *blk, const char *fw_dir, const char *ticket_path,
 		fprintf(stderr, "[nas] timed out waiting for network registration (%ds)\n", wait_reg_s);
 		return 1;
 	}
-	return cmd_data_up(cdc, apn, user, pass, parent_if, rmnet_if, mux_id);
+	return cmd_data_up(cdc, apn, user, pass, parent_if, rmnet_if, mux_id, mav13);
 }
 
 int main(int argc, char **argv)
@@ -337,7 +337,7 @@ int main(int argc, char **argv)
 	const char *tty = NULL;
 	const char *sahara = NULL;
 	const char *cdc = NULL;
-	const char *parent_if = "wwan0";
+	const char *parent_if = NULL;
 	const char *rmnet_if = "rmnet0";
 	const char *to = NULL;
 	const char *text = NULL;
@@ -384,6 +384,8 @@ int main(int argc, char **argv)
 	enum board_kind board = detect_board(compat);
 	if (!tty)
 		tty = "/dev/ttyUSB0";
+	if (!parent_if)
+		parent_if = board == BOARD_MAV13 ? "mhi_hwip0" : "wwan0";
 	if (!cdc)
 		cdc = board == BOARD_MAV13 ? "/dev/wwan0qmi0" : "/dev/cdc-wdm0";
 	if (!sahara && board == BOARD_MAV13 && !tty_explicit)
@@ -404,7 +406,7 @@ int main(int argc, char **argv)
 	if (strcmp(cmd, "status") == 0)
 		return cmd_status(cdc, ensure_online);
 	if (strcmp(cmd, "data-up") == 0)
-		return cmd_data_up(cdc, apn, user, pass, parent_if, rmnet_if, mux_id);
+		return cmd_data_up(cdc, apn, user, pass, parent_if, rmnet_if, mux_id, board == BOARD_MAV13);
 	if (strcmp(cmd, "sms") == 0) {
 		if (!to || !text) { usage(argv[0]); return 2; }
 		return cmd_sms(cdc, to, text);
