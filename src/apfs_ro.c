@@ -948,8 +948,7 @@ int mav10_load_from_apfs(const char *blk_path, struct mav10_fw_set *out)
 	}
 
 	if ((rc = vol_open_by_name(&nx, "Preboot", &v_preboot)) < 0 ||
-	    (rc = vol_open_by_name(&nx, "Baseband Data", &v_bb)) < 0 ||
-	    (rc = vol_open_by_name(&nx, "Hardware", &v_hw)) < 0) {
+	    (rc = vol_open_by_name(&nx, "Baseband Data", &v_bb)) < 0) {
 		fprintf(stderr, "[apfs] required APFS volume missing (%s)\n", strerror(-rc));
 		nx_close(&nx);
 		return rc;
@@ -971,12 +970,17 @@ int mav10_load_from_apfs(const char *blk_path, struct mav10_fw_set *out)
 	free(act);
 
 	char bb_dir[256];
-	snprintf(bb_dir, sizeof(bb_dir), "/%s/usr/local/standalone/firmware/Baseband/Mav10", active);
-
 	uint64_t bb_oid = 0;
+	int mav13 = 0;
+	snprintf(bb_dir, sizeof(bb_dir), "/%s/usr/local/standalone/firmware/Baseband/Mav10", active);
 	rc = vol_lookup(&v_preboot, bb_dir, &bb_oid);
 	if (rc < 0) {
-		fprintf(stderr, "[apfs] Mav10 directory missing in Preboot\n");
+		snprintf(bb_dir, sizeof(bb_dir), "/%s/usr/local/standalone/firmware/Baseband/Mav13", active);
+		rc = vol_lookup(&v_preboot, bb_dir, &bb_oid);
+		mav13 = 1;
+	}
+	if (rc < 0) {
+		fprintf(stderr, "[apfs] Mav10/Mav13 directory missing in Preboot\n");
 		nx_close(&nx);
 		return rc;
 	}
@@ -1015,69 +1019,78 @@ int mav10_load_from_apfs(const char *blk_path, struct mav10_fw_set *out)
 		return rc;
 	}
 
-	const char *fd_dir = "/FactoryData/System/Library/Caches/com.apple.factorydata";
-	uint64_t fd_oid = 0;
-	rc = vol_lookup(&v_hw, fd_dir, &fd_oid);
-	if (rc < 0) {
-		fprintf(stderr, "[apfs] factorydata directory missing in Hardware\n");
-		mav10_fw_free(out);
-		nx_close(&nx);
-		return rc;
-	}
-	struct hw_cb_ctx hc = {0};
-	rc = vol_list_dir(&v_hw, fd_oid, on_hw_entry, &hc);
-	if (rc < 0 || hc.bbpv_count != 1 || hc.bbcl_count != 1) {
-		fprintf(stderr, "[apfs] expected 1 bbpv-* and 1 bbcl-*, got %d and %d\n",
-			hc.bbpv_count, hc.bbcl_count);
-		mav10_fw_free(out);
-		nx_close(&nx);
-		return -ENOENT;
-	}
+	if (!mav13) {
+		if ((rc = vol_open_by_name(&nx, "Hardware", &v_hw)) < 0) {
+			fprintf(stderr, "[apfs] required APFS volume missing (%s)\n", strerror(-rc));
+			mav10_fw_free(out);
+			nx_close(&nx);
+			return rc;
+		}
 
-	char fd_path[512];
-	uint8_t *raw = NULL, *unwrapped = NULL, *hdr_wrapped = NULL;
-	size_t raw_len = 0, ulen = 0, wlen = 0;
+		const char *fd_dir = "/FactoryData/System/Library/Caches/com.apple.factorydata";
+		uint64_t fd_oid = 0;
+		rc = vol_lookup(&v_hw, fd_dir, &fd_oid);
+		if (rc < 0) {
+			fprintf(stderr, "[apfs] factorydata directory missing in Hardware\n");
+			mav10_fw_free(out);
+			nx_close(&nx);
+			return rc;
+		}
+		struct hw_cb_ctx hc = {0};
+		rc = vol_list_dir(&v_hw, fd_oid, on_hw_entry, &hc);
+		if (rc < 0 || hc.bbpv_count != 1 || hc.bbcl_count != 1) {
+			fprintf(stderr, "[apfs] expected 1 bbpv-* and 1 bbcl-*, got %d and %d\n",
+				hc.bbpv_count, hc.bbcl_count);
+			mav10_fw_free(out);
+			nx_close(&nx);
+			return -ENOENT;
+		}
 
-	snprintf(fd_path, sizeof(fd_path), "%s/%s", fd_dir, hc.bbpv_name);
-	rc = vol_read_path(&v_hw, fd_path, &raw, &raw_len);
-	if (rc < 0) {
-		mav10_fw_free(out);
-		nx_close(&nx);
-		return rc;
-	}
-	rc = unwrap_im4p_payload(raw, raw_len, "bbpv", &unwrapped, &ulen);
-	free(raw);
-	if (rc < 0) {
-		fprintf(stderr, "[apfs] failed to unwrap IMG4/IM4P bbpv\n");
-		mav10_fw_free(out);
-		nx_close(&nx);
-		return rc;
-	}
-	hdr_wrapped = wrap_mav10_hdr(0x50524F56U, 0x01190000U, unwrapped, ulen, &wlen);
-	free(unwrapped);
-	if (!hdr_wrapped || fw_add_image(out, 0x50524F56U, "bbpv.mbn", hdr_wrapped, wlen) < 0) {
-		free(hdr_wrapped);
-		mav10_fw_free(out);
-		nx_close(&nx);
-		return -ENOMEM;
-	}
+		char fd_path[512];
+		uint8_t *raw = NULL, *unwrapped = NULL, *hdr_wrapped = NULL;
+		size_t raw_len = 0, ulen = 0, wlen = 0;
 
-	raw = NULL;
-	raw_len = 0;
-	snprintf(fd_path, sizeof(fd_path), "%s/%s", fd_dir, hc.bbcl_name);
-	rc = vol_read_path(&v_hw, fd_path, &raw, &raw_len);
-	if (rc < 0) {
-		mav10_fw_free(out);
-		nx_close(&nx);
-		return rc;
-	}
-	hdr_wrapped = wrap_mav10_hdr(0x43414C00U, 0x00500000U, raw, raw_len, &wlen);
-	free(raw);
-	if (!hdr_wrapped || fw_add_image(out, 0x43414C00U, "bbcl.mbn", hdr_wrapped, wlen) < 0) {
-		free(hdr_wrapped);
-		mav10_fw_free(out);
-		nx_close(&nx);
-		return -ENOMEM;
+		snprintf(fd_path, sizeof(fd_path), "%s/%s", fd_dir, hc.bbpv_name);
+		rc = vol_read_path(&v_hw, fd_path, &raw, &raw_len);
+		if (rc < 0) {
+			mav10_fw_free(out);
+			nx_close(&nx);
+			return rc;
+		}
+		rc = unwrap_im4p_payload(raw, raw_len, "bbpv", &unwrapped, &ulen);
+		free(raw);
+		if (rc < 0) {
+			fprintf(stderr, "[apfs] failed to unwrap IMG4/IM4P bbpv\n");
+			mav10_fw_free(out);
+			nx_close(&nx);
+			return rc;
+		}
+		hdr_wrapped = wrap_mav10_hdr(0x50524F56U, 0x01190000U, unwrapped, ulen, &wlen);
+		free(unwrapped);
+		if (!hdr_wrapped || fw_add_image(out, 0x50524F56U, "bbpv.mbn", hdr_wrapped, wlen) < 0) {
+			free(hdr_wrapped);
+			mav10_fw_free(out);
+			nx_close(&nx);
+			return -ENOMEM;
+		}
+
+		raw = NULL;
+		raw_len = 0;
+		snprintf(fd_path, sizeof(fd_path), "%s/%s", fd_dir, hc.bbcl_name);
+		rc = vol_read_path(&v_hw, fd_path, &raw, &raw_len);
+		if (rc < 0) {
+			mav10_fw_free(out);
+			nx_close(&nx);
+			return rc;
+		}
+		hdr_wrapped = wrap_mav10_hdr(0x43414C00U, 0x00500000U, raw, raw_len, &wlen);
+		free(raw);
+		if (!hdr_wrapped || fw_add_image(out, 0x43414C00U, "bbcl.mbn", hdr_wrapped, wlen) < 0) {
+			free(hdr_wrapped);
+			mav10_fw_free(out);
+			nx_close(&nx);
+			return -ENOMEM;
+		}
 	}
 
 	nx_close(&nx);

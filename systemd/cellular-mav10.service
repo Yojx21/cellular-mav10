@@ -1,5 +1,5 @@
 [Unit]
-Description=Apple Mav10 (MDM9625M) cellular modem bring-up
+Description=Apple Mav10/Mav13 cellular modem bring-up
 After=systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 ConditionPathExists=/etc/cellular/enabled
