@@ -83,16 +83,23 @@ int mav10_rmnet_prepare_parent(const char *parent_if)
 	snprintf(path, sizeof(path), "/proc/sys/net/ipv6/conf/%s/disable_ipv6", parent_if);
 	(void)write_sysfs_str(path, "1\n");
 
+	/*
+	 * qmi_wwan ports need raw-IP and pass-through mode. An MHI netdev
+	 * (Mav13 mhi_hwip0) has no QMI function and passes IP natively.
+	 */
 	snprintf(path, sizeof(path), "/sys/class/net/%s/qmi/raw_ip", parent_if);
-	if ((rc = write_sysfs_str(path, "Y\n")) < 0) {
+	rc = write_sysfs_str(path, "Y\n");
+	if (rc == -ENOENT) {
+		rc = 0;
+	} else if (rc < 0) {
 		fprintf(stderr, "[net] failed to set raw_ip=Y on %s: %s\n", parent_if, strerror(-rc));
 		return rc;
-	}
-
-	snprintf(path, sizeof(path), "/sys/class/net/%s/qmi/pass_through", parent_if);
-	if ((rc = write_sysfs_str(path, "Y\n")) < 0) {
-		fprintf(stderr, "[net] failed to set pass_through=Y on %s: %s\n", parent_if, strerror(-rc));
-		return rc;
+	} else {
+		snprintf(path, sizeof(path), "/sys/class/net/%s/qmi/pass_through", parent_if);
+		if ((rc = write_sysfs_str(path, "Y\n")) < 0) {
+			fprintf(stderr, "[net] failed to set pass_through=Y on %s: %s\n", parent_if, strerror(-rc));
+			return rc;
+		}
 	}
 
 	rc = if_set_flags_mtu(parent_if, IFF_UP, 0, 16383);

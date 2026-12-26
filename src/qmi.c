@@ -516,7 +516,6 @@ int mav10_qmi_data_up(struct mav10_qmi_ctx *ctx, const char *apn,
 	uint16_t qerr = 0, vl = 0;
 	const uint8_t *v;
 	int rc;
-	(void)mux_id;
 
 	memset(cfg_out, 0, sizeof(*cfg_out));
 
@@ -533,6 +532,20 @@ int mav10_qmi_data_up(struct mav10_qmi_ctx *ctx, const char *apn,
 
 	if ((rc = qmi_alloc_cid(ctx, QMI_SVC_WDS, &wds_cid)) < 0)
 		return rc;
+
+	/* Bind the mux to the modem's PCIe data port (Mav13 over MHI). */
+	struct tlv_buf bind_req = {0};
+	uint8_t ep[8];
+	q_wr32(ep, 3);     /* PCIe endpoint */
+	q_wr32(ep + 4, 4); /* interface number */
+	tlv_add(&bind_req, 0x10, ep, sizeof(ep));
+	tlv_add_u8(&bind_req, 0x11, mux_id);
+	rc = qmi_txn(ctx, QMI_SVC_WDS, wds_cid, 0x00A2, &bind_req, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
+	printf("[wds] bind_mux_data_port rc=%d err=0x%x mux_id=%u\n", rc, qerr, mux_id);
+	if (rc != 0) {
+		qmi_release_cid(ctx, QMI_SVC_WDS, wds_cid);
+		return -EIO;
+	}
 
 	struct tlv_buf start_req = {0};
 	if (apn && *apn)

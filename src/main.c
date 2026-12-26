@@ -26,12 +26,12 @@ static void usage(const char *prog)
 		"  boot        [--blk DEV | --fw-dir DIR] [--tty DEV | --sahara DEV] [--cdc DEV]\n"
 		"  activate    --ticket FILE [--cdc DEV]\n"
 		"  status      [--cdc DEV] [--online]\n"
-		"  data-up     [--apn APN] [--cdc DEV] [--iface wwan0] [--rmnet rmnet0] [--mux-id 1]\n"
+		"  data-up     [--apn APN] [--cdc DEV] [--iface IF] [--rmnet rmnet0] [--mux-id 1]\n"
 		"  sms         --to NUMBER --text MSG [--cdc DEV]\n"
 		"  up          [--ticket FILE] [--blk DEV | --fw-dir DIR] [--tty DEV] [--sahara DEV]\n"
 		"              [--cdc DEV] [--apn APN] [--wait-reg 25]\n"
 		"Mav10 defaults: --fw-dir /lib/firmware/apple/mav10 --tty /dev/ttyUSB0 --cdc /dev/cdc-wdm0\n"
-		"Mav13 defaults: --fw-dir /lib/firmware/apple/mav13 --sahara /dev/wwan0sahara0 --cdc /dev/wwan0qmi0\n",
+		"Mav13 defaults: --fw-dir /lib/firmware/apple/mav13 --sahara /dev/wwan0sahara0 --cdc /dev/wwan0qmi0 --iface mhi_hwip0\n",
 		prog);
 }
 
@@ -337,7 +337,7 @@ int main(int argc, char **argv)
 	const char *tty = NULL;
 	const char *sahara = NULL;
 	const char *cdc = NULL;
-	const char *parent_if = "wwan0";
+	const char *parent_if = NULL;
 	const char *rmnet_if = "rmnet0";
 	const char *to = NULL;
 	const char *text = NULL;
@@ -384,6 +384,8 @@ int main(int argc, char **argv)
 	enum board_kind board = detect_board(compat);
 	if (!tty)
 		tty = "/dev/ttyUSB0";
+	if (!parent_if)
+		parent_if = board == BOARD_MAV13 ? "mhi_hwip0" : "wwan0";
 	if (!cdc)
 		cdc = board == BOARD_MAV13 ? "/dev/wwan0qmi0" : "/dev/cdc-wdm0";
 	if (!sahara && board == BOARD_MAV13 && !tty_explicit)
