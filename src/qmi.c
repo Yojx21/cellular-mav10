@@ -622,14 +622,16 @@ int mav10_qmi_data_up(struct mav10_qmi_ctx *ctx, const char *apn,
 		return -ENETUNREACH;
 	}
 
-	/* Poll Get Current Settings briefly in case PDP context settles asynchronously */
+	/* Poll Get Current Settings while the PDP context settles.  NAS can
+	 * already report PS attached while the data call still answers
+	 * OUT_OF_CALL (0x0f) for several seconds after Start Network. */
 	struct tlv_buf cur_req = {0};
 	tlv_add_u32(&cur_req, 0x10, 0x000003F0U);
-	for (int attempt = 0; attempt < 5; attempt++) {
+	for (int attempt = 0; attempt < 30; attempt++) {
 		rc = qmi_txn(ctx, QMI_SVC_WDS, wds_cid, 0x002D, &cur_req, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
 		if (rc == 0)
 			break;
-		struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000L };
+		struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
 		nanosleep(&ts, NULL);
 	}
 	if (rc != 0) {
