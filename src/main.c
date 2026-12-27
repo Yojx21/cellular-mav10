@@ -29,7 +29,7 @@ static void usage(const char *prog)
 		"  data-up     [--apn APN] [--cdc DEV] [--iface IF] [--rmnet rmnet0] [--mux-id 1]\n"
 		"  sms         --to NUMBER --text MSG [--cdc DEV]\n"
 		"  up          [--ticket FILE] [--blk DEV | --fw-dir DIR] [--tty DEV] [--sahara DEV]\n"
-		"              [--cdc DEV] [--apn APN] [--wait-reg 25]\n"
+		"              [--cdc DEV] [--apn APN] [--wait-reg 25] [--no-data]\n"
 		"Mav10 defaults: --fw-dir /usr/lib/firmware/apple/mav10 --tty /dev/ttyUSB0 --cdc /dev/cdc-wdm0\n"
 		"Mav13 defaults: --fw-dir /usr/lib/firmware/apple/mav13 --sahara /dev/wwan0sahara0 --cdc /dev/wwan0qmi0 --iface mhi_hwip0\n",
 		prog);
@@ -285,7 +285,7 @@ static int cmd_up(const char *blk, const char *fw_dir, const char *ticket_path,
 		  const char *apn, const char *user, const char *pass,
 		  const char *sahara, const char *tty, const char *cdc,
 		  const char *parent_if, const char *rmnet_if, uint16_t mux_id, int wait_reg_s,
-		  int mav13)
+		  int mav13, int no_data)
 {
 	if (cmd_boot(blk, fw_dir, sahara, tty, cdc) != 0)
 		return 1;
@@ -294,6 +294,10 @@ static int cmd_up(const char *blk, const char *fw_dir, const char *ticket_path,
 		tkt = DEFAULT_TICKET_PATH;
 	if (cmd_activate(tkt, cdc, mav13) != 0)
 		return 1;
+	if (no_data) {
+		printf("[up] modem activated; leaving data setup to ModemManager\n");
+		return 0;
+	}
 
 	struct mav10_qmi_ctx qmi;
 	if (qmi_open(&qmi, cdc) < 0)
@@ -344,6 +348,7 @@ int main(int argc, char **argv)
 	uint16_t mux_id = 1;
 	int ensure_online = 0;
 	int wait_reg = 25;
+	int no_data = 0;
 	int tty_explicit = 0;
 
 	for (int i = 2; i < argc; i++) {
@@ -364,6 +369,7 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--mux-id") == 0 && i + 1 < argc) mux_id = (uint16_t)atoi(argv[++i]);
 		else if (strcmp(argv[i], "--wait-reg") == 0 && i + 1 < argc) wait_reg = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--online") == 0) ensure_online = 1;
+		else if (strcmp(argv[i], "--no-data") == 0) no_data = 1;
 		else {
 			usage(argv[0]);
 			return 2;
@@ -413,7 +419,7 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(cmd, "up") == 0)
 		return cmd_up(blk, fw_dir, ticket, apn, user, pass, sahara, tty, cdc,
-			      parent_if, rmnet_if, mux_id, wait_reg, board == BOARD_MAV13);
+			      parent_if, rmnet_if, mux_id, wait_reg, board == BOARD_MAV13, no_data);
 
 	usage(argv[0]);
 	return 2;

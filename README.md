@@ -21,10 +21,12 @@ cellular-mav10 boot [--blk /dev/nvme0n1p1 | --fw-dir DIR] [--tty /dev/ttyUSB0] [
 cellular-mav10 activate --ticket /var/lib/cellular/activation-ticket.der
 cellular-mav10 status
 cellular-mav10 data-up [--apn orange] [--mux-id 1]
-cellular-mav10 up [--ticket /var/lib/cellular/activation-ticket.der] [--apn orange]
+cellular-mav10 up [--ticket /var/lib/cellular/activation-ticket.der] [--apn orange] [--no-data]
 cellular-mav10 sms --to +33600000000 --text "Hello"
 ```
 
 The board detects the modem type automatically: Mav13 boards use `/dev/wwan0sahara0`, `/dev/wwan0qmi0` and `/usr/lib/firmware/apple/mav13`; Mav10 boards use `/dev/ttyUSB0`, `/dev/cdc-wdm0` and `/usr/lib/firmware/apple/mav10`. Explicit `--fw-dir`, `--sahara`, `--tty` and `--cdc` options override the defaults.
+
+With `up --no-data`, `up` stops after loading firmware and sending the activation ticket, leaving the QMI data connection to ModemManager/NetworkManager (as Plasma Mobile expects).
 
 The systemd unit (`cellular-mav10.service`) runs as root and starts only when `/etc/cellular/enabled` exists and `ExecCondition=/usr/bin/cellular-mav10 check-board` matches a supported board. No udev rule is installed; distributions that want non-root access to the modem channels should provide their own policy. If `/var/lib/cellular/activation-ticket.der` is present, `up` sends it over BSP `0xB002` (Mav10) or `0xB00D` (Mav13); otherwise it registers without a ticket and still brings up data where supported.
