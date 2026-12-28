@@ -117,6 +117,16 @@ static int qmi_result_code(const uint8_t *tlvs, size_t len, uint16_t *err_out)
 	return res == 0 ? 0 : -1;
 }
 
+static int qmi_bsp_state_from_tlvs(const uint8_t *tlvs, size_t len, uint32_t *state_out)
+{
+	uint16_t l = 0;
+	const uint8_t *v = tlv_find(tlvs, len, 0x01U, &l);
+	if (!v || l < 1)
+		return -ENOENT;
+	*state_out = v[0];
+	return 0;
+}
+
 int qmi_open(struct mav10_qmi_ctx *ctx, const char *cdc_wdm_path)
 {
 	memset(ctx, 0, sizeof(*ctx));
@@ -250,6 +260,20 @@ static int qmi_txn(struct mav10_qmi_ctx *ctx, uint8_t svc, uint8_t cid,
 			continue;
 		if (rx[4] != svc)
 			continue;
+		if (svc == QMI_SVC_BSP && rx[6] == 0x04) {
+			/* Keep a 0xB00C activation state indication that arrives while
+			 * waiting for another response (e.g. 0xB00D). */
+			if (n >= 13 && rx[5] == cid && q_rd16(rx + 9) == 0xB00C) {
+				uint16_t tlen = q_rd16(rx + 11);
+				uint32_t state;
+				if ((size_t)n >= 13U + tlen &&
+				    qmi_bsp_state_from_tlvs(rx + 13, tlen, &state) == 0) {
+					ctx->bsp_state = state;
+					ctx->bsp_state_valid = 1;
+				}
+			}
+			continue;
+		}
 		if (svc == QMI_SVC_CTL) {
 			if (rx[5] != 0x00 || rx[6] != 0x01 || rx[7] != (uint8_t)txid)
 				continue;
@@ -310,7 +334,40 @@ static void qmi_release_cid(struct mav10_qmi_ctx *ctx, uint8_t svc, uint8_t cid)
 	qmi_txn(ctx, QMI_SVC_CTL, 0, 0x0023, &req, NULL, 0, NULL, NULL, 2000);
 }
 
-int mav10_qmi_activate(struct mav10_qmi_ctx *ctx, const uint8_t *ticket, size_t ticket_len)
+static int qmi_bsp_wait_state(struct mav10_qmi_ctx *ctx, uint8_t cid, int timeout_ms,
+			      uint32_t *state_out)
+{
+	if (ctx->bsp_state_valid) {
+		*state_out = ctx->bsp_state;
+		ctx->bsp_state_valid = 0;
+		return 0;
+	}
+	double dl = q_now() + (double)timeout_ms / 1000.0;
+
+	while (1) {
+		int rem = (int)((dl - q_now()) * 1000.0);
+		if (rem <= 0)
+			return -ETIMEDOUT;
+		uint8_t rx[2100];
+		int n = qmi_read_pkt(ctx, rx, sizeof(rx), rem);
+		if (n < 0)
+			return n;
+		if (n < 13 || rx[0] != 0x01 || rx[4] != QMI_SVC_BSP ||
+		    rx[5] != cid || rx[6] != 0x04 || q_rd16(rx + 9) != 0xB00C)
+			continue;
+		uint16_t tlen = q_rd16(rx + 11);
+		if ((size_t)n < 13U + tlen)
+			continue;
+		uint32_t state;
+		if (qmi_bsp_state_from_tlvs(rx + 13, tlen, &state) == 0) {
+			*state_out = state;
+			return 0;
+		}
+	}
+}
+
+int mav10_qmi_activate(struct mav10_qmi_ctx *ctx, const uint8_t *ticket, size_t ticket_len,
+		       int mav13)
 {
 	uint8_t bsp_cid = 0;
 	uint8_t tlvs[1024];
@@ -323,43 +380,106 @@ int mav10_qmi_activate(struct mav10_qmi_ctx *ctx, const uint8_t *ticket, size_t 
 	if ((rc = qmi_alloc_cid(ctx, QMI_SVC_BSP, &bsp_cid)) < 0)
 		return rc;
 
-	/* Mirror CommCenter Mav10 BSP query order before checking/sending ticket */
-	(void)qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB008, NULL, NULL, 0, NULL, NULL, 3000);
-	(void)qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB001, NULL, NULL, 0, NULL, NULL, 3000);
-	(void)qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB004, NULL, NULL, 0, NULL, NULL, 3000);
+	if (mav13) {
+		struct tlv_buf req = {0};
+		uint32_t state = 0;
 
-	uint32_t state = 0xFFFFFFFFU;
-	rc = qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB003, NULL, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
-	if (rc == 0) {
-		v = tlv_find(tlvs, rlen, 0x03, &vl);
-		if (v && vl >= 4)
-			state = q_rd32(v);
-	}
-	printf("[bsp] initial activation state=0x%x\n", state);
+		ctx->bsp_state_valid = 0;
+		if (tlv_add_u8(&req, 0x01, 1) < 0) {
+			qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
+			return -EINVAL;
+		}
+		rc = qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB00C, &req,
+			     tlvs, sizeof(tlvs), &rlen, &qerr, 3000);
+		if (rc != 0) {
+			fprintf(stderr, "[bsp] 0xB00C ActivationRegister failed rc=%d qmi_err=0x%x\n",
+				rc, qerr);
+			qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
+			return -EACCES;
+		}
+		int have_state = qmi_bsp_state_from_tlvs(tlvs, rlen, &state) == 0;
+		if (!have_state && ctx->bsp_state_valid) {
+			state = ctx->bsp_state;
+			have_state = 1;
+		}
+		if (have_state)
+			printf("[bsp] ActivationRegister (0xB00C) accepted; state=%u%s\n",
+			       state, state == 0 ? " (activated)" : "");
+		else
+			printf("[bsp] ActivationRegister (0xB00C) accepted\n");
 
-	if (state != 0) {
-		if (!ticket || ticket_len == 0) {
-			printf("[bsp] modem unactivated (state=0x%x) and no ticket supplied; continuing without 0xB002 activation\n", state);
-		} else {
-			struct tlv_buf req = {0};
+		if (have_state && state == 0) {
+			printf("[bsp] already activated; skipping 0xB00D\n");
+		} else if (ticket && ticket_len > 0) {
+			ctx->bsp_state_valid = 0;
+			req.len = 0;
 			if (tlv_add(&req, 0x01, ticket, (uint16_t)ticket_len) < 0) {
 				qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
 				return -EINVAL;
 			}
-			rc = qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB002, &req, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
+			rc = qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB00D, &req,
+				     tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
 			if (rc != 0) {
-				fprintf(stderr, "[bsp] 0xB002 activation failed rc=%d qmi_err=0x%x\n", rc, qerr);
+				fprintf(stderr, "[bsp] 0xB00D ActivationSetTicket failed rc=%d qmi_err=0x%x\n",
+					rc, qerr);
 				qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
 				return -EACCES;
 			}
-			uint32_t new_state = 0xFFFFFFFFU;
-			v = tlv_find(tlvs, rlen, 0x03, &vl);
-			if (v && vl >= 4)
-				new_state = q_rd32(v);
-			printf("[bsp] 0xB002 send activation manifest -> state=0x%x\n", new_state);
-			if (new_state != 0) {
+			printf("[bsp] 0xB00D set activation ticket (%zu B) accepted\n", ticket_len);
+			rc = qmi_bsp_wait_state(ctx, bsp_cid, 3000, &state);
+			if (rc != 0) {
+				fprintf(stderr, "[bsp] activation state wait failed rc=%d\n", rc);
 				qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
 				return -EACCES;
+			}
+			if (state != 0) {
+				fprintf(stderr, "[bsp] activation state=%u (not activated)\n", state);
+				qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
+				return -EACCES;
+			}
+			printf("[bsp] activation state=0 (activated)\n");
+		} else {
+			printf("[bsp] no activation ticket supplied; continuing without 0xB00D\n");
+		}
+	} else {
+		/* Mirror CommCenter Mav10 BSP query order before checking/sending ticket */
+		(void)qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB008, NULL, NULL, 0, NULL, NULL, 3000);
+		(void)qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB001, NULL, NULL, 0, NULL, NULL, 3000);
+		(void)qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB004, NULL, NULL, 0, NULL, NULL, 3000);
+
+		uint32_t state = 0xFFFFFFFFU;
+		rc = qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB003, NULL, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
+		if (rc == 0) {
+			v = tlv_find(tlvs, rlen, 0x03, &vl);
+			if (v && vl >= 4)
+				state = q_rd32(v);
+		}
+		printf("[bsp] initial activation state=0x%x\n", state);
+
+		if (state != 0) {
+			if (!ticket || ticket_len == 0) {
+				printf("[bsp] modem unactivated (state=0x%x) and no ticket supplied; continuing without 0xB002 activation\n", state);
+			} else {
+				struct tlv_buf req = {0};
+				if (tlv_add(&req, 0x01, ticket, (uint16_t)ticket_len) < 0) {
+					qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
+					return -EINVAL;
+				}
+				rc = qmi_txn(ctx, QMI_SVC_BSP, bsp_cid, 0xB002, &req, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
+				if (rc != 0) {
+					fprintf(stderr, "[bsp] 0xB002 activation failed rc=%d qmi_err=0x%x\n", rc, qerr);
+					qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
+					return -EACCES;
+				}
+				uint32_t new_state = 0xFFFFFFFFU;
+				v = tlv_find(tlvs, rlen, 0x03, &vl);
+				if (v && vl >= 4)
+					new_state = q_rd32(v);
+				printf("[bsp] 0xB002 send activation manifest -> state=0x%x\n", new_state);
+				if (new_state != 0) {
+					qmi_release_cid(ctx, QMI_SVC_BSP, bsp_cid);
+					return -EACCES;
+				}
 			}
 		}
 	}
@@ -437,7 +557,7 @@ int mav10_qmi_status(struct mav10_qmi_ctx *ctx, int ensure_online, int *register
 
 int mav10_qmi_data_up(struct mav10_qmi_ctx *ctx, const char *apn,
 		      const char *user, const char *pass,
-		      uint8_t mux_id, struct mav10_net_cfg *cfg_out)
+		      uint8_t mux_id, int mav13, struct mav10_net_cfg *cfg_out)
 {
 	uint8_t wds_cid = 0;
 	uint8_t tlvs[1024];
@@ -445,7 +565,6 @@ int mav10_qmi_data_up(struct mav10_qmi_ctx *ctx, const char *apn,
 	uint16_t qerr = 0, vl = 0;
 	const uint8_t *v;
 	int rc;
-	(void)mux_id;
 
 	memset(cfg_out, 0, sizeof(*cfg_out));
 
@@ -462,6 +581,22 @@ int mav10_qmi_data_up(struct mav10_qmi_ctx *ctx, const char *apn,
 
 	if ((rc = qmi_alloc_cid(ctx, QMI_SVC_WDS, &wds_cid)) < 0)
 		return rc;
+
+	if (mav13) {
+		/* Bind the mux to the modem's PCIe data port (Mav13 over MHI). */
+		struct tlv_buf bind_req = {0};
+		uint8_t ep[8];
+		q_wr32(ep, 3);     /* PCIe endpoint */
+		q_wr32(ep + 4, 4); /* interface number */
+		tlv_add(&bind_req, 0x10, ep, sizeof(ep));
+		tlv_add_u8(&bind_req, 0x11, mux_id);
+		rc = qmi_txn(ctx, QMI_SVC_WDS, wds_cid, 0x00A2, &bind_req, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
+		printf("[wds] bind_mux_data_port rc=%d err=0x%x mux_id=%u\n", rc, qerr, mux_id);
+		if (rc != 0) {
+			qmi_release_cid(ctx, QMI_SVC_WDS, wds_cid);
+			return -EIO;
+		}
+	}
 
 	struct tlv_buf start_req = {0};
 	if (apn && *apn)
@@ -487,14 +622,16 @@ int mav10_qmi_data_up(struct mav10_qmi_ctx *ctx, const char *apn,
 		return -ENETUNREACH;
 	}
 
-	/* Poll Get Current Settings briefly in case PDP context settles asynchronously */
+	/* Poll Get Current Settings while the PDP context settles.  NAS can
+	 * already report PS attached while the data call still answers
+	 * OUT_OF_CALL (0x0f) for several seconds after Start Network. */
 	struct tlv_buf cur_req = {0};
 	tlv_add_u32(&cur_req, 0x10, 0x000003F0U);
-	for (int attempt = 0; attempt < 5; attempt++) {
+	for (int attempt = 0; attempt < 30; attempt++) {
 		rc = qmi_txn(ctx, QMI_SVC_WDS, wds_cid, 0x002D, &cur_req, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
 		if (rc == 0)
 			break;
-		struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000L };
+		struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
 		nanosleep(&ts, NULL);
 	}
 	if (rc != 0) {
