@@ -499,6 +499,24 @@ int mav10_qmi_activate(struct mav10_qmi_ctx *ctx, const uint8_t *ticket, size_t 
 	return 0;
 }
 
+/*
+ * NAS Get Serving System (0x0024) TLV 0x01:
+ *   v[0]=registration_state, v[1]=cs_attach_state, v[2]=ps_attach_state,
+ *   v[3]=selected_network, v[4]=radio_if_len, v[5..]=radio_if[].
+ */
+static int parse_nas_serving_system(const uint8_t *v, uint16_t vl,
+				    uint8_t *reg, uint8_t *cs, uint8_t *ps, uint8_t *rat)
+{
+	if (!v || vl < 5)
+		return -1;
+	*reg = v[0];
+	*cs = v[1];
+	*ps = v[2];
+	uint8_t nrat = v[4];
+	*rat = (nrat > 0 && vl >= 6) ? v[5] : 0;
+	return 0;
+}
+
 int mav10_qmi_status(struct mav10_qmi_ctx *ctx, int ensure_online, int *registered_out)
 {
 	uint8_t dms_cid = 0, nas_cid = 0;
@@ -535,9 +553,9 @@ int mav10_qmi_status(struct mav10_qmi_ctx *ctx, int ensure_online, int *register
 	if ((rc = qmi_alloc_cid(ctx, QMI_SVC_NAS, &nas_cid)) < 0)
 		return rc;
 	rc = qmi_txn(ctx, QMI_SVC_NAS, nas_cid, 0x0024, NULL, tlvs, sizeof(tlvs), &rlen, &qerr, 5000);
-	if (rc == 0 && (v = tlv_find(tlvs, rlen, 0x01, &vl)) != NULL && vl >= 4) {
-		uint8_t reg = v[0], cs = v[1], ps = v[2], nrat = v[3];
-		uint8_t rat = (nrat > 0 && vl >= 5) ? v[4] : 0;
+	if (rc == 0 && (v = tlv_find(tlvs, rlen, 0x01, &vl)) != NULL && vl >= 5) {
+		uint8_t reg = 0, cs = 0, ps = 0, rat = 0;
+		(void)parse_nas_serving_system(v, vl, &reg, &cs, &ps, &rat);
 		uint16_t mcc = 0, mnc = 0;
 		const uint8_t *plmn = tlv_find(tlvs, rlen, 0x12, &vl);
 		if (plmn && vl >= 4) {
@@ -769,6 +787,20 @@ int mav10_selftest_qmi(void)
 		0x00, 0x00, 0x02, 0xC8, 0x34
 	};
 	if (plen != sizeof(expected) || memcmp(pdu, expected, sizeof(expected)) != 0)
+		return -1;
+
+	/* Verify NAS Serving System TLV 0x01 radio_if decoding */
+	uint8_t reg = 0, cs = 0, ps = 0, rat = 0;
+	static const uint8_t nas_lte[] = { 1, 1, 1, 2, 1, 8 };
+	static const uint8_t nas_none[] = { 2, 2, 2, 0, 0 };
+	static const uint8_t nas_short[] = { 1, 1, 1, 2 };
+	if (parse_nas_serving_system(nas_lte, sizeof(nas_lte), &reg, &cs, &ps, &rat) != 0 ||
+	    reg != 1 || cs != 1 || ps != 1 || rat != 8)
+		return -1;
+	if (parse_nas_serving_system(nas_none, sizeof(nas_none), &reg, &cs, &ps, &rat) != 0 ||
+	    reg != 2 || cs != 2 || ps != 2 || rat != 0)
+		return -1;
+	if (parse_nas_serving_system(nas_short, sizeof(nas_short), &reg, &cs, &ps, &rat) == 0)
 		return -1;
 	return 0;
 }
