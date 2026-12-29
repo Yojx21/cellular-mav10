@@ -10,7 +10,7 @@ Supported boards: `apple,n69u`, `apple,n69` (iPhone SE, Mav10) and `apple,n66`, 
 - **QMI client (QMUX over the QMI chardev):**
   - Apple BSP (`0xE2`) activation (Mav10: `0xB008`, `0xB001`, `0xB004`, `0xB003`, `0xB002`; Mav13: `0xB00C` ActivationRegister and `0xB00D` ActivationSetTicket) and RF calibration check (`0xE009`, `0xE018`).
   - `DMS` operating mode online, `NAS` serving-system check, `WDS` data session + `0x00A2` mux bind (mux 1 on the PCIe endpoint for Mav13), and `WMS` `0x0020` GSM 7-bit SMS submit.
-- **`rmnet` network setup over Netlink:** configures the modem netdev (`disable_ipv6=1`, MTU `16383`; on Mav10 `wwan0` also gets `raw_ip=Y`, `pass_through=Y`; on Mav13 it is `mhi_hwip0`, which has no QMI function) and creates `rmnet0` (`mux_id=1`, `RMNET_FLAGS_INGRESS_DEAGGREGATION | RMNET_FLAGS_EGRESS_APPLE_TRAILER`).
+- **`rmnet` network setup over Netlink:** configures the modem netdev (`disable_ipv6=1`, MTU `16383`; on Mav10 the `qmi_wwan` netdev resolved from `/sys/class/usbmisc/<cdc>/device/net`, falling back to `wwan0`, also gets `raw_ip=Y`, `pass_through=Y`; on Mav13 it is `mhi_hwip0`, which has no QMI function) and creates `rmnet0` (`mux_id=1`, `RMNET_FLAGS_INGRESS_DEAGGREGATION | RMNET_FLAGS_EGRESS_APPLE_TRAILER`).
 
 Zero external libraries; uses only libc and Linux kernel UAPI headers.
 

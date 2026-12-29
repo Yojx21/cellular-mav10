@@ -5,8 +5,10 @@
 #include "sahara.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +32,7 @@ static void usage(const char *prog)
 		"  sms         --to NUMBER --text MSG [--cdc DEV]\n"
 		"  up          [--ticket FILE] [--blk DEV | --fw-dir DIR] [--tty DEV] [--sahara DEV]\n"
 		"              [--cdc DEV] [--apn APN] [--wait-reg 25] [--no-data]\n"
-		"Mav10 defaults: --fw-dir /usr/lib/firmware/apple/mav10 --tty /dev/ttyUSB0 --cdc /dev/cdc-wdm0\n"
+		"Mav10 defaults: --fw-dir /usr/lib/firmware/apple/mav10 --tty /dev/ttyUSB0 --cdc /dev/cdc-wdm0 (auto --iface from --cdc, fallback wwan0)\n"
 		"Mav13 defaults: --fw-dir /usr/lib/firmware/apple/mav13 --sahara /dev/wwan0sahara0 --cdc /dev/wwan0qmi0 --iface mhi_hwip0\n",
 		prog);
 }
@@ -250,9 +252,79 @@ static int cmd_status(const char *cdc, int ensure_online)
 	return rc < 0 ? 1 : 0;
 }
 
+static int resolve_netdev_in_dir(const char *net_dir, char *out, size_t cap)
+{
+	DIR *d = opendir(net_dir);
+	if (!d)
+		return -errno;
+	struct dirent *ent;
+	int rc = -ENOENT;
+	while ((ent = readdir(d)) != NULL) {
+		if (ent->d_name[0] == '.')
+			continue;
+		size_t nlen = strlen(ent->d_name);
+		if (nlen == 0 || nlen >= cap)
+			continue;
+		memcpy(out, ent->d_name, nlen + 1);
+		rc = 0;
+		break;
+	}
+	closedir(d);
+	return rc;
+}
+
+static int resolve_qmi_netdev(const char *cdc, char *out, size_t cap)
+{
+	const char *base = strrchr(cdc, '/');
+	base = base ? base + 1 : cdc;
+	if (!*base)
+		return -EINVAL;
+	char net_dir[256];
+	int n = snprintf(net_dir, sizeof(net_dir), "/sys/class/usbmisc/%s/device/net", base);
+	if (n < 0 || (size_t)n >= sizeof(net_dir))
+		return -ENAMETOOLONG;
+	return resolve_netdev_in_dir(net_dir, out, cap);
+}
+
+static int selftest_netdev(void)
+{
+	char tmpl[] = "/tmp/mav10-net-XXXXXX";
+	if (!mkdtemp(tmpl))
+		return -1;
+	char buf[IF_NAMESIZE];
+	int ok = 0;
+	if (resolve_netdev_in_dir(tmpl, buf, sizeof(buf)) != -ENOENT)
+		goto out;
+	char child[256];
+	snprintf(child, sizeof(child), "%s/wwu1i3", tmpl);
+	if (mkdir(child, 0755) != 0)
+		goto out;
+	if (resolve_netdev_in_dir(tmpl, buf, sizeof(buf)) != 0 || strcmp(buf, "wwu1i3") != 0) {
+		rmdir(child);
+		goto out;
+	}
+	rmdir(child);
+	ok = 1;
+out:
+	rmdir(tmpl);
+	return ok ? 0 : -1;
+}
+
 static int cmd_data_up(const char *cdc, const char *apn, const char *user, const char *pass,
 		       const char *parent_if, const char *rmnet_if, uint16_t mux_id, int mav13)
 {
+	char resolved_if[IF_NAMESIZE];
+	if (!parent_if) {
+		if (mav13) {
+			parent_if = "mhi_hwip0";
+		} else if (resolve_qmi_netdev(cdc, resolved_if, sizeof(resolved_if)) == 0) {
+			printf("[net] resolved %s -> %s\n", cdc, resolved_if);
+			parent_if = resolved_if;
+		} else {
+			parent_if = "wwan0";
+		}
+	}
+
 	if (mav10_rmnet_prepare_parent(parent_if) < 0)
 		return 1;
 
@@ -377,7 +449,8 @@ int main(int argc, char **argv)
 	}
 
 	if (strcmp(cmd, "--selftest") == 0) {
-		if (mav10_selftest_apfs() != 0 || mav10_selftest_qmi() != 0 || selftest_board() != 0) {
+		if (mav10_selftest_apfs() != 0 || mav10_selftest_qmi() != 0 ||
+		    selftest_board() != 0 || selftest_netdev() != 0) {
 			fprintf(stderr, "selftest failed\n");
 			return 1;
 		}
@@ -390,8 +463,6 @@ int main(int argc, char **argv)
 	enum board_kind board = detect_board(compat);
 	if (!tty)
 		tty = "/dev/ttyUSB0";
-	if (!parent_if)
-		parent_if = board == BOARD_MAV13 ? "mhi_hwip0" : "wwan0";
 	if (!cdc)
 		cdc = board == BOARD_MAV13 ? "/dev/wwan0qmi0" : "/dev/cdc-wdm0";
 	if (!sahara && board == BOARD_MAV13 && !tty_explicit)
